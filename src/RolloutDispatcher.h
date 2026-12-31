@@ -7,6 +7,7 @@
 #include "Rollout.h"
 #include "ThreadPool.h"
 #include <memory>
+#include <iterator>
 #include <limits>
 #include <tuple>
 #include <unordered_set>
@@ -47,8 +48,8 @@ concept ResultsPolicy =
     { a.jsonify() } -> std::convertible_to<nlohmann::ordered_json>;
   };
 
-// The dispatcher holds a back-pointer to its owning controller and reads config / thread pool / the cut-off
-// decision and advances the progress reported through it. The full definition is available at instantiation (RolloutController.h
+// The dispatcher holds a back-pointer to its owning controller and reads config / thread pool
+// and advances the progress reported through it. The full definition is available at instantiation (RolloutController.h
 // includes this header, defines the controller, and befriends the dispatcher).
 template <ResultsPolicy ResultsType>
 class RolloutController;
@@ -57,27 +58,25 @@ class RolloutController;
  * @brief Rollout policy dispatcher valuing the candidates and the deferrals of the decision points by simulation.
  *
  * The dispatcher owns the collections of candidates of the choices, of the entries of children of sequential ad-hoc
- * subprocesses and of the deliveries of messages, constructed with the deferrals of the controller, so that the
- * candidates of deferred decision points are neither evaluated nor yielded. On each dispatch it takes up to `candidates`
- * feasible candidates from each collection, all if `candidates` is zero, and sorts them by their rewards, a tie keeping
- * the order of the collections, the front being the greedy decision. The options are these candidates in this order,
- * the deferral of the decision point of a candidate being inserted immediately after the first, best candidate of the
- * decision point if the model states a deferral there whose condition holds on the token of the decision point and if
- * the deferral is admissible. A deferral thus is an option once per decision point, and the first `candidates` options
- * are rolled out, the deferrals counting towards them.
+ * subprocesses and of the deliveries of messages, each constructed with the deferrals of its kind of decision, so that
+ * the candidates of deferred decision points are neither evaluated nor yielded. The options are the decisions possible:
+ * the feasible candidates of each collection and, for each decision point with a feasible candidate, the decision to
+ * defer it if there is one. They are sorted by their rewards, a tie going to the collection listed first and within it
+ * to acting, so that the front is the decision the greedy controller takes. The first `candidates` options are rolled
+ * out, all if `candidates` is zero.
  *
  * Every option is rolled out `repetitions` times from the current state on its own queue of the shared thread pool,
  * the r-th rollout of every option on the fork with index r, so that all options are valued on the same predictions,
- * with the decision points deferred by the controller deferred in the simulation as well. With a single repetition the
+ * with the decision points deferred in the run deferred in the simulation as well. With a single repetition the
  * front is valued by the stored baseline. This assumes that a scenario whose future is uncertain is always run with
  * several repetitions, so that with a single one nothing uncertain is disclosed and the baseline is exactly the rollout
  * of the front. With several repetitions the front is rolled out as every other option and together with them, the
  * baseline having drawn values the run may since have disclosed otherwise, and an option is cancelled against the
  * results of the front once they are complete. The option with the best results is taken, a tie keeping the earlier
  * option and a deferral never winning a tie against acting. When an option other than the front wins, the baseline is
- * advanced to its results. A candidate taken is dispatched; a deferral taken is placed in the deferrals of the
- * controller, after which the dispatcher chooses again among the options remaining, and it returns no event only when
- * none remains. Header-only so the results type stays an open policy parameter; the forward simulation of a single
+ * advanced to its results. The option taken is dispatched; the deferrals record a deferral once the engine announces it,
+ * after which the options remaining are valued anew. No event is returned only if there is no option.
+ * Header-only so the results type stays an open policy parameter; the forward simulation of a single
  * option is delegated to the non-template Rollout. The results are held by `shared_ptr` and moved, never copied, so a
  * heavy results type is never deep-copied.
  */
@@ -85,9 +84,9 @@ template <ResultsPolicy ResultsType>
 class RolloutDispatcher : public BPMNOS::Execution::EventDispatcher {
 public:
   RolloutDispatcher( std::shared_ptr<BPMNOS::Execution::Evaluator> evaluator, RolloutController<ResultsType>* controller )
-    : choices(evaluator, controller->deferrals, controller->config.bisect)
-    , entries(evaluator, controller->deferrals)
-    , deliveries(evaluator, controller->deferrals)
+    : choices(evaluator, choiceDeferrals, controller->config.bisect)
+    , entries(evaluator, entryDeferrals)
+    , deliveries(evaluator, deliveryDeferrals)
     , evaluator(std::move(evaluator))
     , controller(controller)
   {
@@ -97,31 +96,18 @@ public:
   }
 
   std::shared_ptr<BPMNOS::Execution::Event> dispatchEvent( const BPMNOS::Execution::SystemState* systemState ) override {
-    // a deferral taken is placed and the options remaining are valued anew with it in place
-    for (;;) {
-      auto options = gatherOptions();
-      if ( options.empty() ) {
-        return nullptr;
-      }
-
-      // Once the controller's cut-off is reached, stop branching and dispatch the greedy front (the
-      // reward-best feasible candidate) without rolling out — exactly as a greedy controller would.
-      if ( controller->cutoff() ) {
-        return options.front().decision;
-      }
-
-      auto best = rollOut(options, systemState);
-      if ( !options[best].deferral ) {
-        return options[best].decision;
-      }
-      auto token = options[best].decision->token.lock();
-      assert( token );
-      controller->deferrals.defer(token.get());
+    auto options = gatherOptions();
+    if ( options.empty() ) {
+      return nullptr;
     }
+    return options[ rollOut(options, systemState) ];
   }
 
   void connect( BPMNOS::Execution::Mediator* mediator ) override {
-    // the candidates register for the observables they need
+    // the deferrals and the candidates register for the observables they need
+    choiceDeferrals.connect(mediator);
+    entryDeferrals.connect(mediator);
+    deliveryDeferrals.connect(mediator);
     choices.connect(mediator);
     entries.connect(mediator);
     deliveries.connect(mediator);
@@ -129,89 +115,79 @@ public:
   }
 
 protected:
-  /// An option rolled out: a candidate decision, or the deferral of the decision point of the candidate decision.
-  struct Option {
-    std::shared_ptr<BPMNOS::Execution::Decision> decision;
-    bool deferral;
-  };
-
+  // the decision points deferred by kind of decision, declared before the collections, which read them
+  BPMNOS::Execution::Deferrals choiceDeferrals{BPMNOS::Execution::Choices::requestType};               ///< the deferred choices
+  BPMNOS::Execution::Deferrals entryDeferrals{BPMNOS::Execution::SequentialEntries::requestType};      ///< the performers whose entries are deferred
+  BPMNOS::Execution::Deferrals deliveryDeferrals{BPMNOS::Execution::MessageDeliveries::requestType};   ///< the deferred deliveries of messages
   BPMNOS::Execution::Choices choices;                       ///< the candidates of the choices
   BPMNOS::Execution::SequentialEntries entries;             ///< the candidates of the entries of children of sequential ad-hoc subprocesses
   BPMNOS::Execution::MessageDeliveries deliveries;          ///< the candidates of the deliveries of messages that are not explicitly addressed
   std::shared_ptr<BPMNOS::Execution::Evaluator> evaluator;  ///< shared with the candidate collections and with each Rollout
-  RolloutController<ResultsType>* controller;   ///< owning controller; source of config (candidates/repetitions), threadPool and deferrals, holder of baselineResults, and the cut-off decision
+  RolloutController<ResultsType>* controller;   ///< owning controller; source of config (candidates/repetitions) and threadPool, and holder of baselineResults
   std::vector<ThreadPool::QueueId> queues;   ///< one queue per option, grown lazily and reused across dispatches
   std::mutex copyMutex;             ///< serializes each rollout's deep copy of the shared source state (the engine is not internally synchronized; the copy reads lazily-pruning containers that mutate on read)
 
-  /// Appends up to `candidates` feasible candidates of the collection, all if `candidates` is zero, with their rewards.
+  /// Appends the feasible candidates of the collection, up to `candidates` if positive, followed by the decisions to defer
+  /// the decision points of its feasible candidates.
   template <typename Collection>
-  void gather( Collection& collection, std::vector< std::pair< double, std::shared_ptr<BPMNOS::Execution::Decision> > >& candidates ) {
+  void gather( Collection& collection, const BPMNOS::Execution::Deferrals& deferrals, std::vector< std::shared_ptr<BPMNOS::Execution::Decision> >& options ) {
+    using namespace BPMNOS::Execution;
     std::size_t count = 0;
+    std::unordered_set<const Token*> decisionPoints;   // those whose deferral has been considered
+    std::vector< std::shared_ptr<Decision> > deferralDecisions;
     for ( auto candidate : collection ) {
       if ( std::get<0>(candidate) <= -std::numeric_limits<double>::infinity() ) {
         break; // reward-ordered descending: infeasible candidates (-infinity) sort last
       }
       // The decision is the weak Event, the second-to-last element of the candidate tuple.
       constexpr std::size_t eventIndex = std::tuple_size<decltype(candidate)>::value - 2;
-      auto decision = std::dynamic_pointer_cast<BPMNOS::Execution::Decision>( std::get<eventIndex>(candidate).lock() );
+      auto decision = std::dynamic_pointer_cast<Decision>( std::get<eventIndex>(candidate).lock() );
       if ( !decision ) {
         continue; // decision expired before it could be assessed
       }
-      candidates.emplace_back( std::get<0>(candidate), std::move(decision) );
-      if ( controller->config.candidates && ++count >= controller->config.candidates ) {
-        break;
+      auto request = decision->request.lock();
+      assert( request );
+      if ( !controller->config.candidates || count < controller->config.candidates ) {
+        options.push_back( std::move(decision) );
+        ++count;
+      }
+      auto decisionPoint = Deferrals::decisionPoint(request->token);
+      if ( !Deferrals::deferralOf(decisionPoint) || !decisionPoints.insert(decisionPoint).second ) {
+        continue;
+      }
+      if ( auto deferral = deferrals.createDecision(request.get(), evaluator.get()) ) {
+        deferralDecisions.push_back( std::move(deferral) );
       }
     }
+    std::ranges::move(deferralDecisions, std::back_inserter(options));
   }
 
-  /// Returns the first `candidates` options, all if `candidates` is zero: the candidates of all collections by their
-  /// rewards, the deferral of a decision point following its first candidate where it may be taken.
-  std::vector<Option> gatherOptions() {
-    using namespace BPMNOS::Execution;
-    std::vector< std::pair< double, std::shared_ptr<Decision> > > candidates;
-    gather(choices, candidates);
-    gather(entries, candidates);
-    gather(deliveries, candidates);
-    // a tie keeps the order of the collections, as in the greedy controller
-    std::ranges::stable_sort(candidates, std::ranges::greater{}, [](const auto& candidate) { return candidate.first; });
-
-    const std::size_t limit = controller->config.candidates;
-    std::vector<Option> options;
-    std::unordered_set<const Token*> decisionPoints;
-    for ( auto& [reward, decision] : candidates ) {
-      if ( limit && options.size() >= limit ) {
-        break;
-      }
-      options.push_back( { decision, false } );
-      auto token = decision->token.lock();
-      assert( token );
-      auto decisionPoint = Deferrals::decisionPoint(token.get());
-      if ( !decisionPoints.insert(decisionPoint).second ) {
-        continue; // the deferral of the decision point follows its first candidate
-      }
-      auto deferral = Deferrals::deferralOf(decisionPoint);
-      if (
-        deferral &&
-        ( !limit || options.size() < limit ) &&
-        deferral->conditionHolds(decisionPoint->status, *decisionPoint->data) &&
-        controller->deferrals.isAdmissible(deferral)
-      ) {
-        options.push_back( { decision, true } );
-      }
+  /// Returns the first `candidates` options by their rewards, all if `candidates` is zero.
+  std::vector< std::shared_ptr<BPMNOS::Execution::Decision> > gatherOptions() {
+    std::vector< std::shared_ptr<BPMNOS::Execution::Decision> > options;
+    gather(choices, choiceDeferrals, options);
+    gather(entries, entryDeferrals, options);
+    gather(deliveries, deliveryDeferrals, options);
+    // a tie keeps the order above, as in the greedy controller
+    std::ranges::stable_sort(options, std::ranges::greater{}, [](const auto& decision) { return decision->reward().value(); });
+    if ( controller->config.candidates && options.size() > controller->config.candidates ) {
+      options.resize( controller->config.candidates );
     }
     return options;
   }
 
   /// Rolls out the options and returns the index of the option taken, advancing the baseline if it is not the front.
-  std::size_t rollOut( const std::vector<Option>& options, const BPMNOS::Execution::SystemState* systemState ) {
-    // The decision points deferred by the controller are deferred in every simulation as well; each is identified by
-    // the token of one of its requests, which the simulation finds in its copy of the state.
-    std::vector<const BPMNOS::Execution::Token*> deferredTokens;
-    for ( auto& [decisionPoint, entry] : controller->deferrals.getDeferrals() ) {
-      for ( auto& request_ptr : std::get<0>(entry) ) {
-        if ( auto request = request_ptr.lock() ) {
-          deferredTokens.push_back( request->token );
-          break;
+  std::size_t rollOut( const std::vector< std::shared_ptr<BPMNOS::Execution::Decision> >& options, const BPMNOS::Execution::SystemState* systemState ) {
+    // The decision points deferred in the run are deferred in every simulation as well, each identified by one of its
+    // pending requests.
+    std::vector<const BPMNOS::Execution::DecisionRequest*> deferredRequests;
+    for ( auto deferrals : { &choiceDeferrals, &entryDeferrals, &deliveryDeferrals } ) {
+      for ( auto& [decisionPoint, entry] : deferrals->getDeferrals() ) {
+        for ( auto& request_ptr : std::get<0>(entry) ) {
+          if ( auto request = request_ptr.lock() ) {
+            deferredRequests.push_back( request.get() );
+            break;
+          }
         }
       }
     }
@@ -244,8 +220,8 @@ protected:
     std::vector< std::future<void> > jobs;
     for ( std::size_t optionIndex = noRepetitions ? 1 : 0; optionIndex < options.size(); ++optionIndex ) {
       for ( unsigned int round = 0; round < controller->config.repetitions; ++round ) {
-        jobs.push_back( controller->threadPool.submit( queues[optionIndex], [this, &options, &deferredTokens, &results, &resultMutexes, &dominated, systemState, optionIndex, round]() {
-          Rollout rollout( options[optionIndex].decision, options[optionIndex].deferral, deferredTokens, systemState, evaluator, controller->config.bisect, round, copyMutex );
+        jobs.push_back( controller->threadPool.submit( queues[optionIndex], [this, &options, &deferredRequests, &results, &resultMutexes, &dominated, systemState, optionIndex, round]() {
+          Rollout rollout( options[optionIndex], deferredRequests, systemState, evaluator, controller->config.bisect, round, copyMutex );
           if ( auto* finalState = rollout.getSystemState() ) {
             std::lock_guard lock( resultMutexes[optionIndex] );
             results[optionIndex]->add( finalState );
@@ -281,6 +257,7 @@ protected:
 
     // Take the option with the best results, an option cancelled as dominated being excluded; a tie keeps the earlier
     // option, except that acting wins a tie against a deferral, so that rollout never waits without reason.
+    auto isDeferral = [&options](std::size_t optionIndex) { return options[optionIndex]->template is<BPMNOS::Execution::DeferralDecision>() != nullptr; };
     std::size_t bestIndex = 0;
     for ( std::size_t optionIndex = 1; optionIndex < options.size(); ++optionIndex ) {
       if ( dominated[optionIndex] ) {
@@ -288,7 +265,7 @@ protected:
       }
       if (
         *results[optionIndex] > *results[bestIndex] ||
-        ( options[bestIndex].deferral && !options[optionIndex].deferral && !( *results[bestIndex] > *results[optionIndex] ) )
+        ( isDeferral(bestIndex) && !isDeferral(optionIndex) && !( *results[bestIndex] > *results[optionIndex] ) )
       ) {
         bestIndex = optionIndex;
       }

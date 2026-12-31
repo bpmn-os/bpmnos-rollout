@@ -81,7 +81,6 @@ add_executable(bpmnos-rollout
   src/Results.cpp
   src/Rollout.cpp
   src/ThreadPool.cpp
-  src/DecisionCounter.cpp
 )
 
 rollout_compile_options(bpmnos-rollout)

@@ -7,9 +7,9 @@ using namespace BPMNOS::Model;
 
 namespace BPMNOS::Rollout {
 
-Rollout::Rollout( const std::shared_ptr<Decision>& selectedDecision, bool deferral, const std::vector<const Token*>& deferredTokens, const SystemState* foreignState, std::shared_ptr<Evaluator> evaluator, std::optional<size_t> bisect, unsigned int index, std::mutex& copyMutex )
+Rollout::Rollout( const std::shared_ptr<Decision>& selectedDecision, const std::vector<const DecisionRequest*>& deferredRequests, const SystemState* foreignState, std::shared_ptr<Evaluator> evaluator, std::optional<size_t> bisect, unsigned int index, std::mutex& copyMutex )
   : engine(foreignState->scenario->dataProvider->getModel())
-  , greedyController(evaluator, deferrals, { .bisect = bisect })
+  , greedyController(evaluator, { .bisect = bisect })
   , evaluator(std::move(evaluator))
 {
   // Connect the sub-engine's greedy policy before installing the state, so its cached candidate sources are
@@ -31,21 +31,14 @@ Rollout::Rollout( const std::shared_ptr<Decision>& selectedDecision, bool deferr
     std::lock_guard<std::mutex> lock(copyMutex);
     engine.initializeSystemState(std::move(scenario), foreignState);
   }
-  // the installed state ended every deferral of the sub-engine, so that the decision points deferred by the controller
-  // rolling out are deferred anew, each found in the copied state by the instance and the node of a token awaiting it
-  for ( auto token : deferredTokens ) {
-    deferrals.defer( findToken(token) );
+  // The decision points deferred in the run are deferred in the copied state by announcing the decisions to defer them to
+  // the greedy policy, whose dispatchers record them as those they take themselves.
+  for ( auto request : deferredRequests ) {
+    DeferralDecision deferral( findToken(request->token)->decisionRequest.get(), this->evaluator.get() );
+    greedyController.notice( static_cast<const Observable*>(&deferral) );
   }
-  if ( deferral ) {
-    auto token = selectedDecision->token.lock();
-    assert( token );
-    deferrals.defer( findToken(token.get()) );
-    engine.resume();
-  }
-  else {
-    decision = cloneDecision(selectedDecision);
-    engine.resume(decision);
-  }
+  decision = cloneDecision(selectedDecision);
+  engine.resume(decision);
 }
 
 const Token* Rollout::findToken( const Token* original ) {
@@ -90,14 +83,18 @@ const Token* Rollout::findToken( const Token* original ) {
 }
 
 std::shared_ptr<BPMNOS::Execution::Decision> Rollout::cloneDecision( const std::shared_ptr<BPMNOS::Execution::Decision>& original ) {
-  auto originalToken = original->token.lock();
-  assert( originalToken );
-  auto* token = findToken(originalToken.get());
+  // the token awaiting the decision, which for the entries of a performer is not the token deferred
+  auto originalRequest = original->request.lock();
+  assert( originalRequest );
+  auto* token = findToken(originalRequest->token);
   auto* systemState = engine.getSystemState();   // the copy installed by initializeSystemState
 
   // Create the equivalent decision for the copied token, carrying the same data.
   if ( dynamic_cast<BPMNOS::Execution::EntryDecision*>(original.get()) ) {
     return std::make_shared<EntryDecision>(token->decisionRequest.get(), evaluator.get());
+  }
+  else if ( dynamic_cast<BPMNOS::Execution::DeferralDecision*>(original.get()) ) {
+    return std::make_shared<DeferralDecision>(token->decisionRequest.get(), evaluator.get());
   }
   else if ( auto* choice = dynamic_cast<BPMNOS::Execution::ChoiceDecision*>(original.get()) ) {
     return std::make_shared<ChoiceDecision>(token->decisionRequest.get(), choice->choices, evaluator.get());

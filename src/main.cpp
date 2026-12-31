@@ -4,8 +4,6 @@
 #include <string>
 #include <future>
 #include <mutex>
-#include <cmath>
-#include <algorithm>
 #include <cstddef>
 #include <random>
 #include <optional>
@@ -18,8 +16,8 @@
 
 void print_usage() {
   std::cout << "Usage:" << std::endl;
-  std::cout << "\tbpmnos-rollout --model <model file> --data <data file> [--json <json file>] [--provider {static|expected|dynamic|stochastic}] [--seed <number>] [--evaluator {local|guided}] [--folders <folder1> <folder2> ...] [--candidates <number>] [--repetitions <number>] [--cutoff <number>] [--threads <number>] [--bisect <number>] [--verbose]" << std::endl;
-  std::cout << "\tbpmnos-rollout -m <model file> -d <data file> [-j <json file>] [-p <provider>] [-s <number>] [-e <evaluator>] [-f <folder1> <folder2> ...] [-ca <number>] [-r <number>] [-cu <number>] [-t <number>] [-b <number>] [-v]" << std::endl;
+  std::cout << "\tbpmnos-rollout --model <model file> --data <data file> [--json <json file>] [--provider {static|expected|dynamic|stochastic}] [--seed <number>] [--evaluator {local|guided}] [--folders <folder1> <folder2> ...] [--candidates <number>] [--repetitions <number>] [--threads <number>] [--bisect <number>] [--verbose]" << std::endl;
+  std::cout << "\tbpmnos-rollout -m <model file> -d <data file> [-j <json file>] [-p <provider>] [-s <number>] [-e <evaluator>] [-f <folder1> <folder2> ...] [-ca <number>] [-r <number>] [-t <number>] [-b <number>] [-v]" << std::endl;
   std::cout << std::endl;
   std::cout << "\t-m, --model <model file>:             name of the BPMN model file" << std::endl;
   std::cout << "\t-d, --data <data file>:               name of the CSV file containing the instance data" << std::endl;
@@ -30,7 +28,6 @@ void print_usage() {
   std::cout << "\t-f, --folder <folder1> <folder2> ...: folders in which lookup tables can be found" << std::endl;
   std::cout << "\t-ca, --candidates <number>:           max candidate decisions assessed per step (0 = unlimited, default)" << std::endl;
   std::cout << "\t-r, --repetitions <number>:           rollouts per candidate for stochastic scenarios (default: 1)" << std::endl;
-  std::cout << "\t-cu, --cutoff <number>:               max number of decisions made before switching to greedy (0 = unlimited, default)" << std::endl;
   std::cout << "\t-t, --threads <number>:               number of parallel rollout threads, 0 = all available (default: 1)" << std::endl;
   std::cout << "\t-b, --bisect <number>:                bisect choices allowing at least this number of values (default: only decimal choices without a step)" << std::endl;
   std::cout << "\t-v, --verbose:                        display the execution log" << std::endl;
@@ -50,7 +47,6 @@ struct Arguments {
   bool verbose = false;
   unsigned int candidates = 0;  // max candidate decisions to be rolled out (0 = unlimited)
   unsigned int repetitions = 1; // rollouts per candidate for stochastic scenarios
-  double cutoff = 0.0;          // fraction of greedy baseline decisions to be actually rolled out (0.0 = unlimited)
   unsigned int threads = 1;     // number of parallel rollout threads
 };
 
@@ -88,9 +84,6 @@ Arguments parse_arguments(int argc, char* argv[]) {
     }
     else if ((arg == "--repetitions" || arg == "-r") && i + 1 < argc) {
       args.repetitions = static_cast<unsigned int>(std::stoul(argv[++i]));
-    }
-    else if ((arg == "--cutoff" || arg == "-cu") && i + 1 < argc) {
-      args.cutoff = static_cast<double>(std::stod(argv[++i]));
     }
     else if ((arg == "--threads" || arg == "-t") && i + 1 < argc) {
       args.threads = static_cast<unsigned int>(std::stoul(argv[++i]));
@@ -166,10 +159,8 @@ int main(int argc, char* argv[]) {
   auto evaluator = createEvaluator();
 
   // Greedy baseline: run the greedy controller once per repetition and collect each final system state's
-  // objective as the first progress reported; their numbers of decisions determine the cutoff. The repetitions run in parallel on the thread pool (one queue).
+  // objective as the first progress reported. The repetitions run in parallel on the thread pool (one queue).
   auto greedyResults = std::make_shared<BPMNOS::Rollout::Results>();
-  // For the cutoff: count the rolled-out decisions of each greedy baseline run and keep the maximum.
-  std::size_t maxDecisionCount = 0;
   {
     BPMNOS::Rollout::ThreadPool pool(args.threads);
     auto greedyQueue = pool.addQueue();
@@ -189,17 +180,14 @@ int main(int argc, char* argv[]) {
         // a run beginning before its first instance only ticks through empty instants
         auto greedyStartTime = dataProvider->getEarliestInstantiationTime(*greedyScenario);
 
-        BPMNOS::Rollout::DecisionCounter greedyDecisionCounter;   // declared before the engine so it outlives it
         BPMNOS::Execution::Engine greedyEngine(model);
         BPMNOS::Execution::GreedyController greedyController(evaluator, { .bisect = args.bisect });
         greedyController.connect(&greedyEngine);
-        greedyDecisionCounter.connect(&greedyEngine);   // count the baseline's rolled-out decisions for the cutoff
         greedyEngine.run(std::move(greedyScenario), greedyStartTime);
 
         // The final system state is valid while greedyEngine is alive (here); add it under the lock.
         std::lock_guard greedyResultsLock(greedyResultsMutex);
         greedyResults->add(greedyEngine.getSystemState());
-        maxDecisionCount = std::max(maxDecisionCount, greedyDecisionCounter.count());
       }) );
     }
 
@@ -211,8 +199,7 @@ int main(int argc, char* argv[]) {
   
   auto scenario = dataProvider->createScenario();
   BPMNOS::Execution::Engine engine(model);
-  auto cutoff = (unsigned int)std::ceil(args.cutoff * (double)maxDecisionCount);
-  BPMNOS::Rollout::RolloutController<BPMNOS::Rollout::Results>::Config config{ .candidates = args.candidates, .repetitions = args.repetitions, .cutoff = cutoff, .threads = args.threads, .bisect = args.bisect };
+  BPMNOS::Rollout::RolloutController<BPMNOS::Rollout::Results>::Config config{ .candidates = args.candidates, .repetitions = args.repetitions, .threads = args.threads, .bisect = args.bisect };
   // Build and subscribe the verbose progress logger here (where the engine is available), then move ownership
   // into the controller, which reports the initial baseline and every update through it (or prints a plain
   // tab-separated table when no logger is given).

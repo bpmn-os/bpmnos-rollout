@@ -6,7 +6,6 @@
 #include "Results.h"
 #include "ThreadPool.h"
 #include "RolloutDispatcher.h"
-#include "DecisionCounter.h"
 #include <memory>
 #include <optional>
 #include <utility>
@@ -29,11 +28,8 @@ namespace BPMNOS::Rollout {
  *
  * The decisions compete without precedence: a single `RolloutDispatcher` takes the candidates of the choices, a choice
  * allowing at least `config.bisect` values being searched by bisection, of the entries and of the message deliveries,
- * sorts them by their rewards, and rolls out the first `config.candidates` options, which are these candidates and,
- * after the first candidate of every decision point for which the model states a deferral whose condition holds, the
- * deferral of that decision point, if a deferral is admissible. The controller holds the deferrals it places, subscribed
- * to the notifications it forwards, so that a deferral ends at its first reconsideration, and its collections withhold
- * the candidates of deferred decision points.
+ * and the decision to defer a decision point where there is one, sorts them by their rewards, and rolls out the first
+ * `config.candidates` of these options. A deferral is a decision as any other and is not distinguished by the controller.
  *
  * Templated on the results type (the aggregation/selection policy); header-only so it never assumes a
  * particular results type. Every alternative is rolled out from the current state at every decision; the
@@ -50,7 +46,6 @@ public:
   struct Config {
     unsigned int candidates = 0;  ///< max candidate decisions to be rolled out (0 = unlimited)
     unsigned int repetitions = 1; ///< rollouts per candidate for stochastic scenarios (averaged)
-    unsigned int cutoff = 0;      ///< max number of decisions made before switching to greedy (0 = unlimited)
     unsigned int threads = 1;     ///< number of threads used for rollouts (0 = all available hardware threads)
     std::optional<size_t> bisect = std::nullopt; ///< least number of values of a choice searched by bisection, by the rollout and by the greedy policy it simulates (none = only a decimal attribute without a step)
   };
@@ -62,8 +57,6 @@ public:
     , logger(std::move(logger))
     , threadPool(config.threads)
   {
-    // the deferrals end at the reconsiderations the controller forwards to them
-    deferrals.connect(this);
     // The choices, the sequential entries and the message deliveries compete in a single rollout dispatcher, which
     // advances the baseline in place to a winner's results.
     dispatchers.push_back( std::make_unique<RolloutDispatcher<ResultsType>>(evaluator, this) );
@@ -83,16 +76,7 @@ public:
     for ( auto& eventDispatcher : dispatchers ) {
       eventDispatcher->connect(this);
     }
-    if ( config.cutoff ) {
-      decisionCounter.connect(mediator);   // count rolled-out decisions only when a cutoff is set (no overhead otherwise)
-    }
     BPMNOS::Execution::Controller::connect(mediator);
-  }
-
-  /// True once the number of rolled-out decisions dispatched on the main engine reaches the cutoff; the
-  /// rollout dispatchers then fall back to greedy. `config.cutoff == 0` means no cutoff (never true).
-  bool cutoff() const {
-    return config.cutoff && decisionCounter.count() >= config.cutoff;
   }
 
   /// Wall-clock seconds elapsed since this controller was constructed (≈ since the live run started);
@@ -123,18 +107,16 @@ protected:
   }
 
 private:
-  // The rollout dispatchers hold a back-pointer to this controller, read config, threadPool, and cutoff()
+  // The rollout dispatchers hold a back-pointer to this controller, read config and threadPool
   // through it, and advance baselineResults.
   template <ResultsPolicy R>
   friend class RolloutDispatcher;
 
   Config config;
-  BPMNOS::Execution::Deferrals deferrals;   ///< The decision points deferred by the rollout, read by the collections of the dispatcher; declared before the dispatchers, which it outlives
   std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();   ///< construction time; anchors elapsedSeconds() (≈ start of the live run, as the controller is built just before engine.run).
   std::shared_ptr<ResultsType> baselineResults;   ///< Baseline reported as progress; starts as the greedy result from the start, reseated to the winner's result whenever a non-greedy candidate is dispatched. Values the greedy decision if a single repetition is made, which assumes that a scenario whose future is uncertain is always run with several, and no decision otherwise. Advanced by every rollout dispatcher via the back-pointer.
   std::unique_ptr<BPMNOS::Execution::Recorder> logger;   ///< Owned sink (built and subscribed by the caller, moved in via the constructor) for baseline entries; null = print plain progress lines. Used by the rollout dispatchers via the back-pointer.
   ThreadPool threadPool;         ///< Shared pool the rollout dispatchers run their rollouts on (sized config.threads).
-  DecisionCounter decisionCounter;   ///< counts rolled-out decisions on the main engine; consulted by cutoff() (subscribed only when config.cutoff != 0)
   std::vector< std::unique_ptr<BPMNOS::Execution::EventDispatcher> > dispatchers;   ///< The rollout dispatcher.
 };
 
